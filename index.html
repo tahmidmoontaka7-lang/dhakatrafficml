@@ -39,6 +39,7 @@
 
   <style>
     html, body { background: #0c1118; }
+    .leaflet-tile-pane { filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%); }
     .leaflet-container { background: #0c1118; font-family: "Source Sans 3", system-ui, sans-serif; }
     .jam-pin {
       display: flex; align-items: center; justify-content: center;
@@ -69,7 +70,7 @@
     <header class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
       <div>
         <h1 class="font-display text-3xl font-bold tracking-tight sm:text-4xl">Dhaka traffic, right now</h1>
-        <p class="mt-1 text-mist">Predicted jam levels for 20 areas, based on the current time and weather.</p>
+        <p class="mt-1 text-mist">Real-time ML prediction powered by live Dhaka weather &amp; time context.</p>
       </div>
       <div class="sm:text-right">
         <div id="clock-time" class="font-display text-4xl font-bold tabular-nums sm:text-5xl">--:--:--</div>
@@ -144,15 +145,15 @@
     <!-- Area cards -->
     <section class="mt-8" aria-labelledby="areas-title">
       <h2 id="areas-title" class="font-display text-2xl font-bold">All areas, most congested first</h2>
-      <p class="mt-1 text-sm text-mist">Select an area to find it on the map.</p>
+      <p class="mt-1 text-sm text-mist">Current jam and the +1 hr forecast both come from the ML model. The arrow shows whether the forecast is above or below the current value. Select an area to find it on the map.</p>
       <div id="area-grid" class="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
         <p class="text-mist">Loading live predictions...</p>
       </div>
     </section>
 
     <footer class="mt-10 border-t border-line pt-4 text-xs text-mist">
-      Predictions come from a model trained on synthetic data, so treat them as estimates, not measured traffic.
-      Weather from Open-Meteo.
+      Predictions come from a Random Forest model trained on synthetic data, using the current Dhaka time and live weather
+      from Open-Meteo. Treat them as estimates, not measured traffic.
     </footer>
   </div>
 
@@ -206,10 +207,10 @@
     // ---------- Map ----------
     function initMap() {
       map = L.map("map", { zoomControl: true, scrollWheelZoom: true }).setView([23.79, 90.4], 12);
-      L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
-        maxZoom: 18,
-        subdomains: "abcd",
-        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>',
+      // Standard OpenStreetMap tiles; the dark look comes from the CSS filter on .leaflet-tile-pane.
+      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 19,
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
       }).addTo(map);
     }
 
@@ -223,11 +224,26 @@
       });
     }
 
-    function popupHtml(area) {
-      return `<strong>${escapeHtml(area.name)}</strong><br>${area.jam_percentage}% jam, ${LEVELS[area.level].label.toLowerCase()}`;
+    const TRENDS = {
+      up: { arrow: "↑", label: "rising", color: "#f43f5e" },
+      down: { arrow: "↓", label: "falling", color: "#34d399" },
+      steady: { arrow: "→", label: "steady", color: "#8a97a8" },
+    };
+
+    function trendBadge(area, forecastLabel) {
+      const trend = TRENDS[area.trend] || TRENDS.steady;
+      return `<span style="color:${trend.color}" class="font-semibold">${trend.arrow}<span class="sr-only"> ${trend.label} at ${escapeHtml(forecastLabel)}</span></span>`;
     }
 
-    function updateMarkers(areas) {
+    function popupHtml(area, forecastLabel) {
+      return `<div style="min-width:180px">
+        <strong>${escapeHtml(area.name)}</strong><br>
+        Current jam: <strong>${area.jam_percentage}%</strong> (${LEVELS[area.level].label.toLowerCase()})<br>
+        +1 hr forecast: <strong>${area.predicted_next_hour_jam}%</strong> ${trendBadge(area, forecastLabel)}
+      </div>`;
+    }
+
+    function updateMarkers(areas, forecastLabel) {
       const bounds = [];
       areas.forEach((area) => {
         const latlng = [area.lat, area.lon];
@@ -236,11 +252,11 @@
         if (!marker) {
           marker = L.marker(latlng, { icon: pinIcon(area), keyboard: true, title: area.name }).addTo(map);
           marker.bindTooltip(escapeHtml(area.name), { direction: "top", offset: [0, -14], className: "dark-tip" });
-          marker.bindPopup(popupHtml(area));
+          marker.bindPopup(popupHtml(area, forecastLabel));
           markers.set(area.name, marker);
         } else {
           marker.setIcon(pinIcon(area));
-          marker.setPopupContent(popupHtml(area));
+          marker.setPopupContent(popupHtml(area, forecastLabel));
         }
       });
       if (!firstRenderDone && bounds.length) {
@@ -249,7 +265,7 @@
     }
 
     // ---------- Cards ----------
-    function renderCards(areas) {
+    function renderCards(areas, forecastLabel) {
       const sorted = [...areas].sort((a, b) => b.jam_percentage - a.jam_percentage);
       const grid = $("area-grid");
       grid.innerHTML = sorted.map((area) => {
@@ -260,9 +276,22 @@
               <span class="font-semibold">${escapeHtml(area.name)}</span>
               <span class="text-sm font-semibold" style="color:${level.color}">${level.label}</span>
             </div>
-            <div class="mt-2 flex items-baseline gap-1">
-              <span class="font-display text-4xl font-bold tabular-nums">${area.jam_percentage.toFixed(0)}</span>
-              <span class="font-display text-lg text-mist">%</span>
+            <div class="mt-2 flex items-end justify-between gap-2">
+              <div>
+                <div class="text-xs text-mist">Current jam</div>
+                <div class="flex items-baseline gap-1">
+                  <span class="font-display text-4xl font-bold tabular-nums">${area.jam_percentage.toFixed(0)}</span>
+                  <span class="font-display text-lg text-mist">%</span>
+                </div>
+              </div>
+              <div class="text-right">
+                <div class="text-xs text-mist">+1 hr forecast</div>
+                <div class="flex items-baseline justify-end gap-1">
+                  <span class="font-display text-2xl font-bold tabular-nums">${area.predicted_next_hour_jam.toFixed(0)}</span>
+                  <span class="font-display text-sm text-mist">%</span>
+                  <span class="text-xl leading-none">${trendBadge(area, forecastLabel)}</span>
+                </div>
+              </div>
             </div>
             <div class="mt-3 h-2 overflow-hidden rounded-full bg-line">
               <div class="h-full rounded-full" style="width:${area.jam_percentage}%;background:${level.color}"></div>
@@ -360,8 +389,8 @@
         serverBaseMs = Date.parse(data.timestamp);
         perfBaseMs = performance.now();
 
-        updateMarkers(data.areas);
-        renderCards(data.areas);
+        updateMarkers(data.areas, data.forecast_for);
+        renderCards(data.areas, data.forecast_for);
         renderSummary(data);
         renderWeather(data.weather);
         renderContext(data);

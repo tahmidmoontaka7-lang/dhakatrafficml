@@ -5,17 +5,17 @@ FastAPI backend for the live Dhaka traffic jam predictor.
 
 - Loads `traffic_model.joblib` once at startup.
 - `/predict-live` reads the current time in Asia/Dhaka, fetches live weather from
-  Open-Meteo (no API key), and predicts the jam percentage for all areas.
+  Open-Meteo (no API key needed), and uses the Random Forest model to predict the
+  current jam percentage and the next 1-hour forecast for all areas.
 - `/` serves `index.html`.
 
-No database is used. The only in-memory state is a tiny weather cache (5 minutes)
-so that many browsers refreshing every 60 seconds do not hammer Open-Meteo.
+No database is used. The only in-memory state is a 5-minute weather cache.
 """
 
 import logging
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -26,8 +26,8 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 
-logger = logging.getLogger("dhaka_traffic")
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("dhaka_traffic")
 
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = BASE_DIR / "traffic_model.joblib"
@@ -39,6 +39,9 @@ DHAKA_LAT, DHAKA_LON = 23.8103, 90.4125
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 WEATHER_TIMEOUT_SECONDS = 8.0
 WEATHER_CACHE_TTL_SECONDS = 300
+
+# Forecast vs current difference (in jam-percentage points) below which the trend is "steady".
+TREND_THRESHOLD = 3.0
 
 DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
@@ -89,7 +92,7 @@ async def lifespan(app: FastAPI):
             f"Model file not found at {MODEL_PATH}. Run `python train_model.py` first."
         )
     bundle = joblib.load(MODEL_PATH)
-    # Single-row-batch predictions are faster without thread-pool overhead.
+    # Small batch predictions are faster without thread-pool overhead.
     bundle["model"].n_jobs = 1
     state["bundle"] = bundle
     logger.info("Model loaded with %d areas.", len(bundle["areas"]))
@@ -173,57 +176,92 @@ async def fetch_live_weather() -> dict[str, Any]:
         }
 
 
-def predict_all_areas(now: datetime, is_rainy: bool) -> tuple[list[dict[str, Any]], bool, bool]:
-    """Run one batched model prediction for every area at the given Dhaka time."""
+def _time_context(ts: datetime, bundle: dict[str, Any]) -> tuple[int, int, bool, bool]:
+    """Return (hour, day_of_week, is_weekend, is_rush_hour) for a Dhaka timestamp."""
+    hour = ts.hour
+    day_of_week = ts.weekday()  # Monday=0 ... Friday=4, Saturday=5, Sunday=6
+    is_weekend = day_of_week in bundle["weekend_days"]
+    rush_key = "weekend" if is_weekend else "weekday"
+    is_rush_hour = hour in bundle["rush_hours"][rush_key]
+    return hour, day_of_week, is_weekend, is_rush_hour
+
+
+def predict_current_and_next(
+    now: datetime, is_rainy: bool
+) -> tuple[list[float], list[float], bool, bool]:
+    """
+    One batched model call for all areas at `now` and at `now + 1 hour`.
+    Adding a real timedelta handles midnight correctly (hour 23 -> hour 0 of the next day,
+    which also moves the weekday, e.g. Thursday 23:00 -> Friday 00:00).
+    """
     bundle = state["bundle"]
     if bundle is None:
         raise HTTPException(status_code=503, detail="Model is not loaded.")
 
-    hour = now.hour
-    day_of_week = now.weekday()  # Monday=0 ... Friday=4, Saturday=5, Sunday=6
-    is_weekend = day_of_week in bundle["weekend_days"]
-    rush_key = "weekend" if is_weekend else "weekday"
-    is_rush_hour = hour in bundle["rush_hours"][rush_key]
-
     areas = bundle["areas"]
-    encoder = bundle["area_encoder"]
-    area_codes = encoder.transform([a["name"] for a in areas])
+    area_codes = bundle["area_encoder"].transform([a["name"] for a in areas])
 
-    features = pd.DataFrame(
-        {
-            "area_encoded": area_codes,
-            "hour": hour,
-            "day_of_week": day_of_week,
-            "is_rainy": int(is_rainy),
-            "is_rush_hour": int(is_rush_hour),
-        }
-    )[bundle["feature_columns"]]
+    def build_features(ts: datetime) -> pd.DataFrame:
+        hour, day_of_week, _, is_rush_hour = _time_context(ts, bundle)
+        return pd.DataFrame(
+            {
+                "area_encoded": area_codes,
+                "hour": hour,
+                "day_of_week": day_of_week,
+                "is_rainy": int(is_rainy),
+                "is_rush_hour": int(is_rush_hour),
+            }
+        )[bundle["feature_columns"]]
 
-    predictions = bundle["model"].predict(features)
+    next_hour_time = now + timedelta(hours=1)
+    features = pd.concat([build_features(now), build_features(next_hour_time)], ignore_index=True)
+    predictions = bundle["model"].predict(features).clip(0.0, 100.0)
+
+    count = len(areas)
+    current_preds = [round(float(v), 1) for v in predictions[:count]]
+    next_preds = [round(float(v), 1) for v in predictions[count:]]
+    _, _, is_weekend, is_rush_hour = _time_context(now, bundle)
+    return current_preds, next_preds, is_weekend, is_rush_hour
+
+
+def compute_trend(forecast: float, current: float) -> str:
+    """Compare the +1 hour forecast with the current prediction (both from the same model)."""
+    difference = forecast - current
+    if difference >= TREND_THRESHOLD:
+        return "up"
+    if difference <= -TREND_THRESHOLD:
+        return "down"
+    return "steady"
+
+
+@app.get("/predict-live")
+async def predict_live() -> JSONResponse:
+    """Current and next-hour jam predictions for every area, using live Dhaka time and weather."""
+    bundle = state["bundle"]
+    if bundle is None:
+        raise HTTPException(status_code=503, detail="Model is not loaded.")
+
+    now = datetime.now(DHAKA_TZ)
+    weather = await fetch_live_weather()
+    current_preds, next_preds, is_weekend, is_rush_hour = predict_current_and_next(
+        now, weather["is_rainy"]
+    )
 
     results = []
-    for area, value in zip(areas, predictions):
-        jam = round(float(min(max(value, 0.0), 100.0)), 1)
+    for area, current, forecast in zip(bundle["areas"], current_preds, next_preds):
         results.append(
             {
                 "name": area["name"],
                 "lat": area["lat"],
                 "lon": area["lon"],
-                "jam_percentage": jam,
-                "level": classify_level(jam),
+                "jam_percentage": current,
+                "level": classify_level(current),
+                "predicted_next_hour_jam": forecast,
+                "trend": compute_trend(forecast, current),
             }
         )
-    return results, is_weekend, is_rush_hour
 
-
-@app.get("/predict-live")
-async def predict_live() -> JSONResponse:
-    """Predict the current jam percentage for all areas using live time and weather."""
-    now = datetime.now(DHAKA_TZ)
-    weather = await fetch_live_weather()
-    areas, is_weekend, is_rush_hour = predict_all_areas(now, weather["is_rainy"])
-
-    average = round(sum(a["jam_percentage"] for a in areas) / len(areas), 1)
+    average = round(sum(a["jam_percentage"] for a in results) / len(results), 1)
     payload = {
         "timestamp": now.isoformat(),
         "time_display": now.strftime("%I:%M:%S %p"),
@@ -231,9 +269,10 @@ async def predict_live() -> JSONResponse:
         "day_name": DAY_NAMES[now.weekday()],
         "is_weekend": is_weekend,
         "is_rush_hour": is_rush_hour,
+        "forecast_for": (now + timedelta(hours=1)).strftime("%I:00 %p"),
         "weather": weather,
         "average_jam": average,
-        "areas": areas,
+        "areas": results,
     }
     # Live data must never be cached by the browser or a proxy.
     return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})
