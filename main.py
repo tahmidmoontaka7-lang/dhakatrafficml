@@ -1,17 +1,19 @@
 """
 main.py
 -------
-FastAPI backend for the live Dhaka traffic jam predictor.
+FastAPI backend for the live Dhaka + Chattogram traffic jam predictor.
 
 - Loads `traffic_model.joblib` once at startup.
-- `/predict-live` reads the current time in Asia/Dhaka, fetches live weather from
-  Open-Meteo (no API key needed), and uses the Random Forest model to predict the
-  current jam percentage and the next 1-hour forecast for all areas.
+- `/predict-live` reads the current time in Asia/Dhaka (one timezone for all of
+  Bangladesh), fetches live weather from Open-Meteo separately for each city, and uses
+  the Random Forest model to predict the current jam percentage and the next 1-hour
+  forecast for every area. The response is grouped by city.
 - `/` serves `index.html`.
 
-No database is used. The only in-memory state is a 5-minute weather cache.
+No database is used. The only in-memory state is a 5-minute weather cache per city.
 """
 
+import asyncio
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -33,8 +35,14 @@ BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = BASE_DIR / "traffic_model.joblib"
 INDEX_PATH = BASE_DIR / "index.html"
 
+# Bangladesh has a single timezone, so both cities share the same clock.
 DHAKA_TZ = ZoneInfo("Asia/Dhaka")
-DHAKA_LAT, DHAKA_LON = 23.8103, 90.4125
+
+# City slugs must match the "city" values stored in the model bundle by train_model.py.
+CITIES: dict[str, dict[str, Any]] = {
+    "dhaka": {"name": "Dhaka", "lat": 23.8103, "lon": 90.4125},
+    "chattogram": {"name": "Chattogram", "lat": 22.3569, "lon": 91.7832},
+}
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 WEATHER_TIMEOUT_SECONDS = 8.0
@@ -79,28 +87,42 @@ WMO_DESCRIPTIONS = {
     99: "Severe thunderstorm with hail",
 }
 
-# Module-level state: loaded model bundle and the short-lived weather cache.
+# Module-level state: loaded model bundle and one short-lived weather cache per city.
 state: dict[str, Any] = {"bundle": None}
-weather_cache: dict[str, Any] = {"data": None, "fetched_at": 0.0}
+weather_cache: dict[str, dict[str, Any]] = {
+    slug: {"data": None, "fetched_at": 0.0} for slug in CITIES
+}
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Load the trained model once when the server starts."""
+    """Load the trained model once and make sure it knows about every configured city."""
     if not MODEL_PATH.exists():
         raise RuntimeError(
             f"Model file not found at {MODEL_PATH}. Run `python train_model.py` first."
         )
     bundle = joblib.load(MODEL_PATH)
+
+    # An older model (single city) has no "city" field. Fail early with a clear message.
+    cities_in_model = {a.get("city") for a in bundle["areas"]}
+    missing = set(CITIES) - cities_in_model
+    unknown = cities_in_model - set(CITIES)
+    if missing or unknown:
+        raise RuntimeError(
+            "traffic_model.joblib does not match the configured cities "
+            f"(missing: {sorted(missing)}, unknown: {sorted(map(str, unknown))}). "
+            "Run `python train_model.py` again."
+        )
+
     # Small batch predictions are faster without thread-pool overhead.
     bundle["model"].n_jobs = 1
     state["bundle"] = bundle
-    logger.info("Model loaded with %d areas.", len(bundle["areas"]))
+    logger.info("Model loaded with %d areas across %d cities.", len(bundle["areas"]), len(CITIES))
     yield
     state["bundle"] = None
 
 
-app = FastAPI(title="Dhaka Live Traffic Predictor", lifespan=lifespan)
+app = FastAPI(title="Bangladesh Live Traffic Predictor", lifespan=lifespan)
 
 
 def classify_level(jam: float) -> str:
@@ -119,19 +141,22 @@ def describe_weather(code: int | None, is_rainy: bool) -> str:
     return "Rain" if is_rainy else "Unknown"
 
 
-async def fetch_live_weather() -> dict[str, Any]:
+async def fetch_live_weather(slug: str) -> dict[str, Any]:
     """
-    Fetch current weather for Dhaka from Open-Meteo.
-    Falls back to the last cached value, then to a safe default, if the API fails.
+    Fetch current weather for one city from Open-Meteo.
+    Falls back to that city's last cached value, then to a safe default, if the API fails.
+    One city failing never affects the other.
     """
+    city = CITIES[slug]
+    cache = weather_cache[slug]
     now = time.monotonic()
-    cached = weather_cache["data"]
-    if cached is not None and (now - weather_cache["fetched_at"]) < WEATHER_CACHE_TTL_SECONDS:
+    cached = cache["data"]
+    if cached is not None and (now - cache["fetched_at"]) < WEATHER_CACHE_TTL_SECONDS:
         return {**cached, "source": "cached"}
 
     params = {
-        "latitude": DHAKA_LAT,
-        "longitude": DHAKA_LON,
+        "latitude": city["lat"],
+        "longitude": city["lon"],
         "current": "temperature_2m,precipitation,rain,showers,weather_code",
         "timezone": "Asia/Dhaka",
     }
@@ -160,11 +185,11 @@ async def fetch_live_weather() -> dict[str, Any]:
             "is_rainy": bool(is_rainy),
             "condition": describe_weather(code, bool(is_rainy)),
         }
-        weather_cache["data"] = data
-        weather_cache["fetched_at"] = now
+        cache["data"] = data
+        cache["fetched_at"] = now
         return {**data, "source": "live"}
     except (httpx.HTTPError, KeyError, ValueError, TypeError) as exc:
-        logger.warning("Open-Meteo request failed: %s", exc)
+        logger.warning("Open-Meteo request failed for %s: %s", city["name"], exc)
         if cached is not None:
             return {**cached, "source": "stale"}
         return {
@@ -177,7 +202,7 @@ async def fetch_live_weather() -> dict[str, Any]:
 
 
 def _time_context(ts: datetime, bundle: dict[str, Any]) -> tuple[int, int, bool, bool]:
-    """Return (hour, day_of_week, is_weekend, is_rush_hour) for a Dhaka timestamp."""
+    """Return (hour, day_of_week, is_weekend, is_rush_hour) for a Dhaka-timezone timestamp."""
     hour = ts.hour
     day_of_week = ts.weekday()  # Monday=0 ... Friday=4, Saturday=5, Sunday=6
     is_weekend = day_of_week in bundle["weekend_days"]
@@ -187,12 +212,12 @@ def _time_context(ts: datetime, bundle: dict[str, Any]) -> tuple[int, int, bool,
 
 
 def predict_current_and_next(
-    now: datetime, is_rainy: bool
+    now: datetime, rainy_by_city: dict[str, bool]
 ) -> tuple[list[float], list[float], bool, bool]:
     """
-    One batched model call for all areas at `now` and at `now + 1 hour`.
-    Adding a real timedelta handles midnight correctly (hour 23 -> hour 0 of the next day,
-    which also moves the weekday, e.g. Thursday 23:00 -> Friday 00:00).
+    One batched model call for all areas of all cities, at `now` and at `now + 1 hour`.
+    Each area uses the rain status of its own city. Adding a real timedelta handles
+    midnight correctly (hour 23 -> hour 0 of the next day, which also moves the weekday).
     """
     bundle = state["bundle"]
     if bundle is None:
@@ -200,6 +225,7 @@ def predict_current_and_next(
 
     areas = bundle["areas"]
     area_codes = bundle["area_encoder"].transform([a["name"] for a in areas])
+    rain_flags = [int(rainy_by_city[a["city"]]) for a in areas]
 
     def build_features(ts: datetime) -> pd.DataFrame:
         hour, day_of_week, _, is_rush_hour = _time_context(ts, bundle)
@@ -208,7 +234,7 @@ def predict_current_and_next(
                 "area_encoded": area_codes,
                 "hour": hour,
                 "day_of_week": day_of_week,
-                "is_rainy": int(is_rainy),
+                "is_rainy": rain_flags,
                 "is_rush_hour": int(is_rush_hour),
             }
         )[bundle["feature_columns"]]
@@ -236,20 +262,26 @@ def compute_trend(forecast: float, current: float) -> str:
 
 @app.get("/predict-live")
 async def predict_live() -> JSONResponse:
-    """Current and next-hour jam predictions for every area, using live Dhaka time and weather."""
+    """Current and next-hour jam predictions, grouped by city, using live time and weather."""
     bundle = state["bundle"]
     if bundle is None:
         raise HTTPException(status_code=503, detail="Model is not loaded.")
 
     now = datetime.now(DHAKA_TZ)
-    weather = await fetch_live_weather()
+
+    # Fetch both cities' weather at the same time.
+    slugs = list(CITIES)
+    weather_list = await asyncio.gather(*(fetch_live_weather(slug) for slug in slugs))
+    weather_by_city = dict(zip(slugs, weather_list))
+
     current_preds, next_preds, is_weekend, is_rush_hour = predict_current_and_next(
-        now, weather["is_rainy"]
+        now, {slug: w["is_rainy"] for slug, w in weather_by_city.items()}
     )
 
-    results = []
+    # Group the per-area predictions by city.
+    grouped: dict[str, list[dict[str, Any]]] = {slug: [] for slug in slugs}
     for area, current, forecast in zip(bundle["areas"], current_preds, next_preds):
-        results.append(
+        grouped[area["city"]].append(
             {
                 "name": area["name"],
                 "lat": area["lat"],
@@ -261,7 +293,17 @@ async def predict_live() -> JSONResponse:
             }
         )
 
-    average = round(sum(a["jam_percentage"] for a in results) / len(results), 1)
+    cities_payload = {}
+    for slug in slugs:
+        areas = grouped[slug]
+        cities_payload[slug] = {
+            "name": CITIES[slug]["name"],
+            "center": {"lat": CITIES[slug]["lat"], "lon": CITIES[slug]["lon"]},
+            "weather": weather_by_city[slug],
+            "average_jam": round(sum(a["jam_percentage"] for a in areas) / len(areas), 1),
+            "areas": areas,
+        }
+
     payload = {
         "timestamp": now.isoformat(),
         "time_display": now.strftime("%I:%M:%S %p"),
@@ -270,9 +312,7 @@ async def predict_live() -> JSONResponse:
         "is_weekend": is_weekend,
         "is_rush_hour": is_rush_hour,
         "forecast_for": (now + timedelta(hours=1)).strftime("%I:00 %p"),
-        "weather": weather,
-        "average_jam": average,
-        "areas": results,
+        "cities": cities_payload,
     }
     # Live data must never be cached by the browser or a proxy.
     return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})

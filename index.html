@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Dhaka Live Traffic</title>
+  <title>Bangladesh Live Traffic</title>
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -39,6 +39,8 @@
 
   <style>
     html, body { background: #0c1118; }
+    /* Dark look for standard OpenStreetMap tiles. Only the tile pane is filtered,
+       so markers and popups keep their real colours. */
     .leaflet-tile-pane { filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%); }
     .leaflet-container { background: #0c1118; font-family: "Source Sans 3", system-ui, sans-serif; }
     .jam-pin {
@@ -56,7 +58,15 @@
     .leaflet-control-attribution { background: rgba(12, 17, 24, 0.8) !important; color: #8a97a8 !important; }
     .leaflet-control-attribution a { color: #8a97a8 !important; }
     .leaflet-bar a { background: #141b25; color: #e6ebf2; border-bottom-color: #243040; }
-    .area-card:focus-visible, .refresh-btn:focus-visible { outline: 2px solid #e6ebf2; outline-offset: 2px; }
+
+    /* City switcher (segmented control) */
+    .city-tab { color: #8a97a8; transition: background-color 0.2s, color 0.2s; }
+    .city-tab:hover { color: #e6ebf2; }
+    .city-tab[aria-selected="true"] { background: #243040; color: #e6ebf2; }
+
+    .area-card:focus-visible, .refresh-btn:focus-visible, .city-tab:focus-visible {
+      outline: 2px solid #e6ebf2; outline-offset: 2px;
+    }
     @media (prefers-reduced-motion: reduce) {
       * { transition: none !important; animation: none !important; }
     }
@@ -66,11 +76,11 @@
 <body class="bg-ink font-body text-snow antialiased">
   <div class="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
 
-    <!-- Header: title on the left, live Dhaka clock on the right -->
+    <!-- Header: title on the left, live Bangladesh clock on the right -->
     <header class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
       <div>
-        <h1 class="font-display text-3xl font-bold tracking-tight sm:text-4xl">Dhaka traffic, right now</h1>
-        <p class="mt-1 text-mist">Real-time ML prediction powered by live Dhaka weather &amp; time context.</p>
+        <h1 id="page-title" class="font-display text-3xl font-bold tracking-tight sm:text-4xl">Dhaka traffic, right now</h1>
+        <p id="page-subtitle" class="mt-1 text-mist">Real-time ML prediction powered by live Dhaka weather &amp; time context.</p>
       </div>
       <div class="sm:text-right">
         <div id="clock-time" class="font-display text-4xl font-bold tabular-nums sm:text-5xl">--:--:--</div>
@@ -78,82 +88,104 @@
       </div>
     </header>
 
+    <!-- City switcher -->
+    <nav class="mt-5" aria-label="City">
+      <div id="city-tabs" role="tablist" aria-label="Select a city" class="inline-flex rounded-xl border border-line bg-panel p-1">
+        <button type="button" role="tab" id="tab-dhaka" data-city="dhaka" aria-selected="true" aria-controls="city-panel"
+                class="city-tab flex items-center gap-2 rounded-lg px-4 py-2 font-semibold sm:px-6">
+          <span>Dhaka</span>
+          <span data-badge="dhaka" class="rounded-md bg-ink px-1.5 py-0.5 text-xs tabular-nums text-mist">--</span>
+        </button>
+        <button type="button" role="tab" id="tab-chattogram" data-city="chattogram" aria-selected="false" aria-controls="city-panel"
+                class="city-tab flex items-center gap-2 rounded-lg px-4 py-2 font-semibold sm:px-6">
+          <span>Chattogram</span>
+          <span data-badge="chattogram" class="rounded-md bg-ink px-1.5 py-0.5 text-xs tabular-nums text-mist">--</span>
+        </button>
+      </div>
+    </nav>
+
     <!-- Error banner (hidden unless a refresh fails) -->
     <div id="error-banner" role="alert" class="mt-4 hidden rounded-lg border border-jam/40 bg-jam/10 px-4 py-3 text-sm text-snow"></div>
 
-    <!-- Map + side panels -->
-    <main class="mt-6 grid gap-4 lg:grid-cols-3">
-      <section class="relative overflow-hidden rounded-xl border border-line lg:col-span-2" aria-label="Traffic map of Dhaka">
-        <div id="map" class="h-[420px] w-full lg:h-[600px]"></div>
+    <!-- Everything below belongs to the selected city -->
+    <div id="city-panel" role="tabpanel" aria-live="polite">
 
-        <div class="pointer-events-none absolute bottom-4 left-4 z-[1000] rounded-lg border border-line bg-panel/95 px-3 py-2 text-sm">
-          <div class="flex items-center gap-2"><span class="h-3 w-3 rounded-full bg-free"></span>Light, under 40%</div>
-          <div class="mt-1 flex items-center gap-2"><span class="h-3 w-3 rounded-full bg-slow"></span>Moderate, 40 to 70%</div>
-          <div class="mt-1 flex items-center gap-2"><span class="h-3 w-3 rounded-full bg-jam"></span>Heavy, over 70%</div>
+      <main class="mt-6 grid gap-4 lg:grid-cols-3">
+        <section class="relative overflow-hidden rounded-xl border border-line lg:col-span-2" aria-label="Traffic map">
+          <div id="map" class="h-[420px] w-full lg:h-[600px]"></div>
+
+          <div class="pointer-events-none absolute bottom-4 left-4 z-[1000] rounded-lg border border-line bg-panel/95 px-3 py-2 text-sm">
+            <div class="flex items-center gap-2"><span class="h-3 w-3 rounded-full bg-free"></span>Light, under 40%</div>
+            <div class="mt-1 flex items-center gap-2"><span class="h-3 w-3 rounded-full bg-slow"></span>Moderate, 40 to 70%</div>
+            <div class="mt-1 flex items-center gap-2"><span class="h-3 w-3 rounded-full bg-jam"></span>Heavy, over 70%</div>
+          </div>
+        </section>
+
+        <aside class="flex flex-col gap-4">
+          <!-- City average -->
+          <section class="rounded-xl border border-line bg-panel p-5" aria-labelledby="avg-title">
+            <h2 id="avg-title" class="text-sm font-semibold text-mist">Dhaka average jam</h2>
+            <div class="mt-2 flex items-baseline gap-2">
+              <span id="avg-value" class="font-display text-5xl font-bold tabular-nums">--</span>
+              <span class="font-display text-2xl text-mist">%</span>
+              <span id="avg-label" class="ml-auto text-sm font-semibold"></span>
+            </div>
+            <div class="mt-3 h-2 overflow-hidden rounded-full bg-line" role="presentation">
+              <div id="avg-bar" class="h-full rounded-full transition-all duration-500" style="width: 0%"></div>
+            </div>
+            <div class="mt-4 grid grid-cols-3 gap-2 text-center text-sm">
+              <div class="rounded-lg bg-ink px-2 py-2"><div id="count-high" class="font-display text-xl font-bold text-jam">0</div><div class="text-mist">Heavy</div></div>
+              <div class="rounded-lg bg-ink px-2 py-2"><div id="count-moderate" class="font-display text-xl font-bold text-slow">0</div><div class="text-mist">Moderate</div></div>
+              <div class="rounded-lg bg-ink px-2 py-2"><div id="count-low" class="font-display text-xl font-bold text-free">0</div><div class="text-mist">Light</div></div>
+            </div>
+            <p id="worst-area" class="mt-4 text-sm text-mist"></p>
+          </section>
+
+          <!-- Weather banner for the selected city -->
+          <section class="rounded-xl border border-line bg-panel p-5" aria-labelledby="weather-title">
+            <h2 id="weather-title" class="text-sm font-semibold text-mist">Weather in Dhaka</h2>
+            <div class="mt-2 flex items-baseline gap-3">
+              <span id="weather-temp" class="font-display text-5xl font-bold tabular-nums">--</span>
+              <span id="weather-condition" class="text-lg">Loading</span>
+            </div>
+            <p id="weather-rain" class="mt-2 text-sm text-mist"></p>
+            <p id="weather-source" class="mt-1 text-xs text-mist"></p>
+          </section>
+
+          <!-- Time context -->
+          <section class="rounded-xl border border-line bg-panel p-5" aria-labelledby="ctx-title">
+            <h2 id="ctx-title" class="text-sm font-semibold text-mist">Right now in the model</h2>
+            <dl class="mt-3 grid grid-cols-3 gap-2 text-sm">
+              <div><dt class="text-mist">Day</dt><dd id="ctx-day" class="font-semibold">--</dd></div>
+              <div><dt class="text-mist">Weekend</dt><dd id="ctx-weekend" class="font-semibold">--</dd></div>
+              <div><dt class="text-mist">Rush hour</dt><dd id="ctx-rush" class="font-semibold">--</dd></div>
+            </dl>
+          </section>
+
+          <!-- Refresh status -->
+          <div class="flex items-center justify-between rounded-xl border border-line bg-panel px-5 py-3 text-sm">
+            <span id="refresh-status" class="text-mist">Loading first update</span>
+            <button id="refresh-btn" type="button" class="refresh-btn rounded-lg border border-line px-3 py-1.5 font-semibold hover:bg-line">Refresh now</button>
+          </div>
+        </aside>
+      </main>
+
+      <!-- Area cards -->
+      <section class="mt-8" aria-labelledby="areas-title">
+        <h2 id="areas-title" class="font-display text-2xl font-bold">All areas in Dhaka, most congested first</h2>
+        <p class="mt-1 text-sm text-mist">
+          Current jam and the +1 hr forecast both come from the ML model. The arrow shows whether the forecast is above or below
+          the current value. Select an area to find it on the map.
+        </p>
+        <div id="area-grid" class="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+          <p class="text-mist">Loading live predictions...</p>
         </div>
       </section>
-
-      <aside class="flex flex-col gap-4">
-        <!-- City average -->
-        <section class="rounded-xl border border-line bg-panel p-5" aria-labelledby="avg-title">
-          <h2 id="avg-title" class="text-sm font-semibold text-mist">City-wide average jam</h2>
-          <div class="mt-2 flex items-baseline gap-2">
-            <span id="avg-value" class="font-display text-5xl font-bold tabular-nums">--</span>
-            <span class="font-display text-2xl text-mist">%</span>
-            <span id="avg-label" class="ml-auto text-sm font-semibold"></span>
-          </div>
-          <div class="mt-3 h-2 overflow-hidden rounded-full bg-line" role="presentation">
-            <div id="avg-bar" class="h-full rounded-full transition-all duration-500" style="width: 0%"></div>
-          </div>
-          <div class="mt-4 grid grid-cols-3 gap-2 text-center text-sm">
-            <div class="rounded-lg bg-ink px-2 py-2"><div id="count-high" class="font-display text-xl font-bold text-jam">0</div><div class="text-mist">Heavy</div></div>
-            <div class="rounded-lg bg-ink px-2 py-2"><div id="count-moderate" class="font-display text-xl font-bold text-slow">0</div><div class="text-mist">Moderate</div></div>
-            <div class="rounded-lg bg-ink px-2 py-2"><div id="count-low" class="font-display text-xl font-bold text-free">0</div><div class="text-mist">Light</div></div>
-          </div>
-          <p id="worst-area" class="mt-4 text-sm text-mist"></p>
-        </section>
-
-        <!-- Weather -->
-        <section class="rounded-xl border border-line bg-panel p-5" aria-labelledby="weather-title">
-          <h2 id="weather-title" class="text-sm font-semibold text-mist">Weather in Dhaka</h2>
-          <div class="mt-2 flex items-baseline gap-3">
-            <span id="weather-temp" class="font-display text-5xl font-bold tabular-nums">--</span>
-            <span id="weather-condition" class="text-lg">Loading</span>
-          </div>
-          <p id="weather-rain" class="mt-2 text-sm text-mist"></p>
-          <p id="weather-source" class="mt-1 text-xs text-mist"></p>
-        </section>
-
-        <!-- Time context -->
-        <section class="rounded-xl border border-line bg-panel p-5" aria-labelledby="ctx-title">
-          <h2 id="ctx-title" class="text-sm font-semibold text-mist">Right now in the model</h2>
-          <dl class="mt-3 grid grid-cols-3 gap-2 text-sm">
-            <div><dt class="text-mist">Day</dt><dd id="ctx-day" class="font-semibold">--</dd></div>
-            <div><dt class="text-mist">Weekend</dt><dd id="ctx-weekend" class="font-semibold">--</dd></div>
-            <div><dt class="text-mist">Rush hour</dt><dd id="ctx-rush" class="font-semibold">--</dd></div>
-          </dl>
-        </section>
-
-        <!-- Refresh status -->
-        <div class="flex items-center justify-between rounded-xl border border-line bg-panel px-5 py-3 text-sm">
-          <span id="refresh-status" class="text-mist">Loading first update</span>
-          <button id="refresh-btn" type="button" class="refresh-btn rounded-lg border border-line px-3 py-1.5 font-semibold hover:bg-line">Refresh now</button>
-        </div>
-      </aside>
-    </main>
-
-    <!-- Area cards -->
-    <section class="mt-8" aria-labelledby="areas-title">
-      <h2 id="areas-title" class="font-display text-2xl font-bold">All areas, most congested first</h2>
-      <p class="mt-1 text-sm text-mist">Current jam and the +1 hr forecast both come from the ML model. The arrow shows whether the forecast is above or below the current value. Select an area to find it on the map.</p>
-      <div id="area-grid" class="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        <p class="text-mist">Loading live predictions...</p>
-      </div>
-    </section>
+    </div>
 
     <footer class="mt-10 border-t border-line pt-4 text-xs text-mist">
-      Predictions come from a Random Forest model trained on synthetic data, using the current Dhaka time and live weather
-      from Open-Meteo. Treat them as estimates, not measured traffic.
+      Predictions come from a Random Forest model trained on synthetic data for Dhaka and Chattogram, using the current
+      Bangladesh time and live weather from Open-Meteo for each city. Treat them as estimates, not measured traffic.
     </footer>
   </div>
 
@@ -165,7 +197,16 @@
     const API_URL = "/predict-live";
     const REFRESH_SECONDS = 60;
     const REQUEST_TIMEOUT_MS = 15000;
-    const DHAKA_TZ = "Asia/Dhaka";
+    const TIMEZONE = "Asia/Dhaka";
+    const FLY_DURATION_SECONDS = 1.4;
+
+    const CITY_SLUGS = ["dhaka", "chattogram"];
+    const CITY_NAMES = { dhaka: "Dhaka", chattogram: "Chattogram" };
+    // Used only until the first API response gives us the real marker bounds.
+    const DEFAULT_VIEWS = {
+      dhaka: { center: [23.79, 90.4], zoom: 12 },
+      chattogram: { center: [22.34, 91.82], zoom: 12 },
+    };
 
     const LEVELS = {
       low: { label: "Light", color: "#34d399" },
@@ -173,9 +214,18 @@
       high: { label: "Heavy", color: "#f43f5e" },
     };
 
+    const TRENDS = {
+      up: { arrow: "↑", label: "rising", color: "#f43f5e" },
+      down: { arrow: "↓", label: "falling", color: "#34d399" },
+      steady: { arrow: "→", label: "steady", color: "#8a97a8" },
+    };
+
     // ---------- State ----------
-    const markers = new Map();      // area name -> Leaflet marker
+    const markers = new Map();      // "city:area" -> Leaflet marker
+    const cityLayers = {};          // city slug -> Leaflet layer group (only the selected one is on the map)
     let map = null;
+    let currentCity = cityFromHash();
+    let lastData = null;            // last successful /predict-live response
     let firstRenderDone = false;
     let inFlight = false;
     let secondsLeft = REFRESH_SECONDS;
@@ -197,21 +247,67 @@
       return "high";
     }
 
+    function cityFromHash() {
+      const slug = window.location.hash.replace("#", "").toLowerCase();
+      return CITY_SLUGS.includes(slug) ? slug : "dhaka";
+    }
+
+    function prefersReducedMotion() {
+      return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    }
+
     const timeFormatter = new Intl.DateTimeFormat("en-GB", {
-      timeZone: DHAKA_TZ, hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true,
+      timeZone: TIMEZONE, hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true,
     });
     const dateFormatter = new Intl.DateTimeFormat("en-GB", {
-      timeZone: DHAKA_TZ, weekday: "long", day: "numeric", month: "long", year: "numeric",
+      timeZone: TIMEZONE, weekday: "long", day: "numeric", month: "long", year: "numeric",
     });
 
     // ---------- Map ----------
     function initMap() {
-      map = L.map("map", { zoomControl: true, scrollWheelZoom: true }).setView([23.79, 90.4], 12);
+      const view = DEFAULT_VIEWS[currentCity];
+      map = L.map("map", { zoomControl: true, scrollWheelZoom: true }).setView(view.center, view.zoom);
+
       // Standard OpenStreetMap tiles; the dark look comes from the CSS filter on .leaflet-tile-pane.
       L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
         maxZoom: 19,
         attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
       }).addTo(map);
+
+      CITY_SLUGS.forEach((slug) => { cityLayers[slug] = L.layerGroup(); });
+      syncLayers();
+    }
+
+    // Show only the selected city's markers.
+    function syncLayers() {
+      CITY_SLUGS.forEach((slug) => {
+        const layer = cityLayers[slug];
+        if (slug === currentCity) {
+          if (!map.hasLayer(layer)) layer.addTo(map);
+        } else if (map.hasLayer(layer)) {
+          map.removeLayer(layer);
+        }
+      });
+    }
+
+    function cityBounds(slug) {
+      const city = lastData && lastData.cities[slug];
+      if (!city || !city.areas.length) return null;
+      return L.latLngBounds(city.areas.map((a) => [a.lat, a.lon]));
+    }
+
+    // Smoothly fly to the city. `animate` is false for the very first render and for reduced-motion users.
+    function moveMapToCity(slug, animate) {
+      const bounds = cityBounds(slug);
+      const useAnimation = animate && !prefersReducedMotion();
+      if (bounds) {
+        if (useAnimation) map.flyToBounds(bounds, { padding: [40, 40], duration: FLY_DURATION_SECONDS });
+        else map.fitBounds(bounds, { padding: [40, 40] });
+      } else {
+        const view = DEFAULT_VIEWS[slug];
+        if (useAnimation) map.flyTo(view.center, view.zoom, { duration: FLY_DURATION_SECONDS });
+        else map.setView(view.center, view.zoom);
+      }
     }
 
     function pinIcon(area) {
@@ -223,12 +319,6 @@
         iconAnchor: [17, 17],
       });
     }
-
-    const TRENDS = {
-      up: { arrow: "↑", label: "rising", color: "#f43f5e" },
-      down: { arrow: "↓", label: "falling", color: "#34d399" },
-      steady: { arrow: "→", label: "steady", color: "#8a97a8" },
-    };
 
     function trendBadge(area, forecastLabel) {
       const trend = TRENDS[area.trend] || TRENDS.steady;
@@ -243,32 +333,32 @@
       </div>`;
     }
 
-    function updateMarkers(areas, forecastLabel) {
-      const bounds = [];
-      areas.forEach((area) => {
-        const latlng = [area.lat, area.lon];
-        bounds.push(latlng);
-        let marker = markers.get(area.name);
-        if (!marker) {
-          marker = L.marker(latlng, { icon: pinIcon(area), keyboard: true, title: area.name }).addTo(map);
-          marker.bindTooltip(escapeHtml(area.name), { direction: "top", offset: [0, -14], className: "dark-tip" });
-          marker.bindPopup(popupHtml(area, forecastLabel));
-          markers.set(area.name, marker);
-        } else {
-          marker.setIcon(pinIcon(area));
-          marker.setPopupContent(popupHtml(area, forecastLabel));
-        }
+    // Create or update markers for every city, so switching cities is instant.
+    function updateMarkers(data) {
+      CITY_SLUGS.forEach((slug) => {
+        const city = data.cities[slug];
+        if (!city) return;
+        city.areas.forEach((area) => {
+          const key = `${slug}:${area.name}`;
+          let marker = markers.get(key);
+          if (!marker) {
+            marker = L.marker([area.lat, area.lon], { icon: pinIcon(area), keyboard: true, title: area.name });
+            marker.bindTooltip(escapeHtml(area.name), { direction: "top", offset: [0, -14], className: "dark-tip" });
+            marker.bindPopup(popupHtml(area, data.forecast_for));
+            cityLayers[slug].addLayer(marker);
+            markers.set(key, marker);
+          } else {
+            marker.setIcon(pinIcon(area));
+            marker.setPopupContent(popupHtml(area, data.forecast_for));
+          }
+        });
       });
-      if (!firstRenderDone && bounds.length) {
-        map.fitBounds(bounds, { padding: [40, 40] });
-      }
     }
 
     // ---------- Cards ----------
     function renderCards(areas, forecastLabel) {
       const sorted = [...areas].sort((a, b) => b.jam_percentage - a.jam_percentage);
-      const grid = $("area-grid");
-      grid.innerHTML = sorted.map((area) => {
+      $("area-grid").innerHTML = sorted.map((area) => {
         const level = LEVELS[area.level];
         return `
           <button type="button" class="area-card rounded-xl border border-line bg-panel p-4 text-left hover:bg-line/60" data-area="${escapeHtml(area.name)}">
@@ -303,16 +393,26 @@
     function onCardClick(event) {
       const card = event.target.closest("[data-area]");
       if (!card) return;
-      const marker = markers.get(card.dataset.area);
+      const marker = markers.get(`${currentCity}:${card.dataset.area}`);
       if (!marker) return;
       map.flyTo(marker.getLatLng(), 14, { duration: 0.8 });
       marker.openPopup();
       $("map").scrollIntoView({ behavior: "smooth", block: "center" });
     }
 
-    // ---------- Panels ----------
-    function renderSummary(data) {
-      const avg = data.average_jam;
+    // ---------- Panels (all driven by the selected city) ----------
+    function renderTexts() {
+      const name = CITY_NAMES[currentCity];
+      $("page-title").textContent = `${name} traffic, right now`;
+      $("page-subtitle").textContent = `Real-time ML prediction powered by live ${name} weather & time context.`;
+      $("avg-title").textContent = `${name} average jam`;
+      $("weather-title").textContent = `Weather in ${name}`;
+      $("areas-title").textContent = `All areas in ${name}, most congested first`;
+      document.title = `${name} Live Traffic`;
+    }
+
+    function renderSummary(city) {
+      const avg = city.average_jam;
       const level = LEVELS[levelFor(avg)];
       $("avg-value").textContent = avg.toFixed(0);
       $("avg-label").textContent = level.label;
@@ -321,12 +421,12 @@
       $("avg-bar").style.background = level.color;
 
       const counts = { low: 0, moderate: 0, high: 0 };
-      data.areas.forEach((a) => { counts[a.level] += 1; });
+      city.areas.forEach((a) => { counts[a.level] += 1; });
       $("count-high").textContent = counts.high;
       $("count-moderate").textContent = counts.moderate;
       $("count-low").textContent = counts.low;
 
-      const worst = data.areas.reduce((a, b) => (b.jam_percentage > a.jam_percentage ? b : a));
+      const worst = city.areas.reduce((a, b) => (b.jam_percentage > a.jam_percentage ? b : a));
       $("worst-area").textContent = `Most congested: ${worst.name} at ${worst.jam_percentage}%.`;
     }
 
@@ -352,13 +452,73 @@
       $("ctx-rush").textContent = data.is_rush_hour ? "Yes" : "No";
     }
 
-    // ---------- Clock (ticks locally, anchored to the server's Dhaka time) ----------
+    // Small average-jam badge on each tab, so the other city is visible at a glance.
+    function renderBadges(data) {
+      CITY_SLUGS.forEach((slug) => {
+        const badge = document.querySelector(`[data-badge="${slug}"]`);
+        const city = data.cities[slug];
+        if (!badge || !city) return;
+        badge.textContent = `${Math.round(city.average_jam)}%`;
+        badge.style.color = LEVELS[levelFor(city.average_jam)].color;
+      });
+    }
+
+    function renderCityPanels() {
+      renderTexts();
+      if (!lastData) return;
+      const city = lastData.cities[currentCity];
+      if (!city) return;
+      renderSummary(city);
+      renderWeather(city.weather);
+      renderCards(city.areas, lastData.forecast_for);
+      renderContext(lastData);
+    }
+
+    // ---------- City switching ----------
+    function updateTabs() {
+      document.querySelectorAll(".city-tab").forEach((tab) => {
+        const selected = tab.dataset.city === currentCity;
+        tab.setAttribute("aria-selected", String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+      });
+      $("city-panel").setAttribute("aria-labelledby", `tab-${currentCity}`);
+    }
+
+    function setCity(slug, { fly = true, updateHash = true } = {}) {
+      if (!CITY_SLUGS.includes(slug)) return;
+      const changed = slug !== currentCity;
+      currentCity = slug;
+      if (updateHash) history.replaceState(null, "", `#${slug}`);
+
+      updateTabs();
+      syncLayers();
+      renderCityPanels();
+      if (fly && changed && map) {
+        map.closePopup();
+        moveMapToCity(slug, true);
+      }
+    }
+
+    function onTabKeydown(event) {
+      const index = CITY_SLUGS.indexOf(currentCity);
+      let next = null;
+      if (event.key === "ArrowRight") next = CITY_SLUGS[(index + 1) % CITY_SLUGS.length];
+      else if (event.key === "ArrowLeft") next = CITY_SLUGS[(index - 1 + CITY_SLUGS.length) % CITY_SLUGS.length];
+      else if (event.key === "Home") next = CITY_SLUGS[0];
+      else if (event.key === "End") next = CITY_SLUGS[CITY_SLUGS.length - 1];
+      if (!next) return;
+      event.preventDefault();
+      setCity(next);
+      $(`tab-${next}`).focus();
+    }
+
+    // ---------- Clock (ticks locally, anchored to the server's Bangladesh time) ----------
     function tickClock() {
       if (serverBaseMs === null) return;
       const nowMs = serverBaseMs + (performance.now() - perfBaseMs);
       const date = new Date(nowMs);
       $("clock-time").textContent = timeFormatter.format(date).toUpperCase();
-      $("clock-date").textContent = `${dateFormatter.format(date)}, Dhaka time`;
+      $("clock-date").textContent = `${dateFormatter.format(date)}, Bangladesh time`;
     }
 
     // ---------- Data loading ----------
@@ -385,16 +545,19 @@
         const response = await fetch(API_URL, { cache: "no-store", signal: controller.signal });
         if (!response.ok) throw new Error(`Server returned ${response.status}`);
         const data = await response.json();
+        if (!data.cities || !data.cities[currentCity]) throw new Error("Unexpected response format");
 
+        lastData = data;
         serverBaseMs = Date.parse(data.timestamp);
         perfBaseMs = performance.now();
 
-        updateMarkers(data.areas, data.forecast_for);
-        renderCards(data.areas, data.forecast_for);
-        renderSummary(data);
-        renderWeather(data.weather);
-        renderContext(data);
+        updateMarkers(data);
+        renderBadges(data);
+        renderCityPanels();
         tickClock();
+
+        // First successful load: frame the selected city without animation.
+        if (!firstRenderDone) moveMapToCity(currentCity, false);
         firstRenderDone = true;
         hideError();
       } catch (err) {
@@ -426,8 +589,19 @@
     // ---------- Boot ----------
     document.addEventListener("DOMContentLoaded", () => {
       initMap();
+      updateTabs();
+      renderTexts();
+
+      $("city-tabs").addEventListener("click", (event) => {
+        const tab = event.target.closest(".city-tab");
+        if (tab) setCity(tab.dataset.city);
+      });
+      $("city-tabs").addEventListener("keydown", onTabKeydown);
       $("area-grid").addEventListener("click", onCardClick);
       $("refresh-btn").addEventListener("click", loadData);
+
+      // Support manual edits of the URL hash (for example opening /#chattogram directly).
+      window.addEventListener("hashchange", () => setCity(cityFromHash(), { updateHash: false }));
 
       // Refresh immediately when the tab becomes visible again after being hidden for a while.
       document.addEventListener("visibilitychange", () => {
